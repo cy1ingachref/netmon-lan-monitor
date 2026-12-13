@@ -606,7 +606,8 @@ def snapshot(devices: dict = None, sync: bool = True) -> list:
     now = time.time()
     with _LOCK:
         _ensure_loaded_locked()
-        _sync_devices_locked(force=sync)
+        if sync:
+            _sync_devices_locked(force=True)
         if devices is None:
             devices = _CACHED_DEVICES
         db = devices or {}

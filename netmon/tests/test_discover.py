@@ -1,9 +1,11 @@
 """tests/test_discover.py - identity layer (device_key, vendor_of, cidr)."""
 import os
 import sys
+import time
 import unittest
+from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netmon import discover
 
 
@@ -17,8 +19,9 @@ class TestDeviceKey(unittest.TestCase):
         self.assertEqual(discover.device_key("", "10.0.0.9"), "10.0.0.9")
 
     def test_real_mac_upper(self):
+        # Canonical separator is "-" (matches devices.json keys / Windows ARP).
         self.assertEqual(discover.device_key("9c:95:61:xx:xx:xx", "192.168.1.7"),
-                         "9C:95:61:XX:XX:XX")
+                         "9C-95-61-XX-XX-XX")
 
     def test_two_unknown_macs_distinct(self):
         a = discover.device_key("?", "192.168.1.5")
@@ -58,6 +61,20 @@ class TestCidr(unittest.TestCase):
         self.assertEqual(rng, [])
 
 
+class TestBoundedScan(unittest.TestCase):
+    def test_huge_subnet_is_not_fully_swept(self):
+        # A /16 has 65534 hosts; pinging all of them made the UI never open.
+        hosts = discover.bounded_scan_hosts("172.16.39.171/16", max_hosts=1024)
+        self.assertLessEqual(len(hosts), 1024)
+        self.assertGreater(len(hosts), 0)
+        self.assertTrue(all(h.startswith("172.16.") for h in hosts))
+
+    def test_small_subnet_unchanged(self):
+        hosts = discover.bounded_scan_hosts("192.168.1.0/24")
+        self.assertIn("192.168.1.1", hosts)
+        self.assertIn("192.168.1.254", hosts)
+
+
 class TestTagGateway(unittest.TestCase):
     def test_role_tagged(self):
         devs = {"192.168.1.1": "1C:61:B4:3F:CF:E8", "192.168.1.5": "aa:bb:cc:dd:ee:ff"}
@@ -79,15 +96,9 @@ class PlaceholderMacUpgradeTest(unittest.TestCase):
         self._tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         self._tf.close()
         discover.DEVICES_DB = self._tf.name
-        # Mock resolve_name to avoid network probes (nbtstat / reverse DNS)
-        # that hang on Linux CI runners.
-        from unittest.mock import patch
-        self._name_patcher = patch.object(discover, 'resolve_name', return_value='')
-        self._name_patcher.start()
 
     def tearDown(self):
         discover.DEVICES_DB = self._bak
-        self._name_patcher.stop()
         try:
             import os
             os.remove(self._tf.name)
@@ -118,15 +129,9 @@ class BulkUpsertTest(unittest.TestCase):
         self._tf.close()
         discover.DEVICES_DB = self._tf.name
         discover._last_bulk_flush = 0.0
-        # Mock resolve_name to avoid network probes (nbtstat / reverse DNS)
-        # that hang on Linux CI runners.
-        from unittest.mock import patch
-        self._name_patcher = patch.object(discover, 'resolve_name', return_value='')
-        self._name_patcher.start()
 
     def tearDown(self):
         discover.DEVICES_DB = self._bak
-        self._name_patcher.stop()
         try:
             import os
             os.remove(self._tf.name)
@@ -153,6 +158,76 @@ class BulkUpsertTest(unittest.TestCase):
         self.assertEqual(len(db), 1, "MAC-primary key keeps one entry across IP change")
         only = next(iter(db.values()))
         self.assertEqual(only["ip"], "192.168.1.77")
+
+
+class TestGatewayCache(unittest.TestCase):
+    def setUp(self):
+        discover._GW_CACHE["at"] = 0.0
+        discover._GW_CACHE["gw"] = ""
+
+    def test_gateway_cached_across_calls(self):
+        route_output = (
+            "Interface List\n"
+            " 19...  ...  Wireless LAN Wi-Fi ...\n"
+            "\n"
+            "IPv4 Route Table\n"
+            "Active Routes:\n"
+            "Network Destination        Netmask          Gateway   Interface  Metric\n"
+            "0.0.0.0                  0.0.0.0          192.168.1.1    192.168.1.13    25\n"
+        )
+        with mock.patch.object(discover, "run", return_value=route_output) as m:
+            first = discover.get_ipv4_gateway()
+            second = discover.get_ipv4_gateway()
+        self.assertEqual(first, "192.168.1.1")
+        self.assertEqual(second, "192.168.1.1")
+        self.assertEqual(m.call_count, 1, "route print must not repeat within TTL")
+
+
+class TestArpTableCache(unittest.TestCase):
+    def setUp(self):
+        discover._ARP_CACHE["at"] = 0.0
+        discover._ARP_CACHE["table"] = {}
+        discover._ARP_CACHE["refreshing"] = False
+
+    def _wait_idle(self, timeout=3.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if not discover._ARP_CACHE["refreshing"]:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_refresh_at_most_once_per_ttl(self):
+        with mock.patch.object(discover, "arp_table",
+                               return_value={"192.168.1.1": "1C-61-B4"}) as m:
+            first = discover.arp_table_cached(max_age=5)
+            self.assertTrue(self._wait_idle())
+            second = discover.arp_table_cached(max_age=5)
+        self.assertEqual(m.call_count, 1, "ARP subprocess must not repeat within TTL")
+        self.assertEqual(second, {"192.168.1.1": "1C-61-B4"})
+
+    def test_refresh_after_ttl(self):
+        with mock.patch.object(discover, "arp_table",
+                               return_value={"192.168.1.1": "1C-61-B4"}) as m:
+            discover.arp_table_cached(max_age=5)
+            self.assertTrue(self._wait_idle())
+            discover._ARP_CACHE["at"] = time.time() - 10
+            discover.arp_table_cached(max_age=5)
+            self.assertTrue(self._wait_idle())
+        self.assertEqual(m.call_count, 2, "ARP refreshes once the TTL expires")
+
+    def test_poll_does_not_wait_for_arp_refresh(self):
+        def slow_arp():
+            time.sleep(1.0)
+            return {"192.168.1.1": "1C-61-B4"}
+
+        with mock.patch.object(discover, "arp_table", side_effect=slow_arp):
+            discover._ARP_CACHE["at"] = 0.0
+            t0 = time.time()
+            table = discover.arp_table_cached(max_age=5)
+            elapsed = time.time() - t0
+        self.assertLess(elapsed, 0.5, "poll must return before the ARP subprocess")
+        self.assertEqual(table, {}, "poll serves the last table while refreshing")
 
 
 if __name__ == "__main__":

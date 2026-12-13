@@ -10,7 +10,7 @@ import sys
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netmon import cli
 
 
@@ -37,6 +37,8 @@ class TestGracefulNoBackend(unittest.TestCase):
         args = _Args()
         with mock.patch.object(cli.capture, "tshark_path", return_value=None), \
              mock.patch.object(cli.capture, "scapy_sniff", return_value=None), \
+             mock.patch.object(cli.capture, "tshark_capture",
+                               return_value=([], [], "host-only")), \
              mock.patch.object(cli.capture, "clear_artifacts"), \
              mock.patch.object(cli.discover, "detect_self",
                                return_value=("192.168.1.5", "24", "Wi-Fi",

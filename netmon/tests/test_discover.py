@@ -1,6 +1,7 @@
 """tests/test_discover.py - identity layer (device_key, vendor_of, cidr)."""
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -163,21 +164,47 @@ class TestArpTableCache(unittest.TestCase):
     def setUp(self):
         discover._ARP_CACHE["at"] = 0.0
         discover._ARP_CACHE["table"] = {}
+        discover._ARP_CACHE["refreshing"] = False
+
+    def _wait_idle(self, timeout=3.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if not discover._ARP_CACHE["refreshing"]:
+                return True
+            time.sleep(0.02)
+        return False
 
     def test_refresh_at_most_once_per_ttl(self):
         with mock.patch.object(discover, "arp_table",
                                return_value={"192.168.1.1": "1C-61-B4"}) as m:
             first = discover.arp_table_cached(max_age=5)
+            self.assertTrue(self._wait_idle())
             second = discover.arp_table_cached(max_age=5)
         self.assertEqual(m.call_count, 1, "ARP subprocess must not repeat within TTL")
-        self.assertEqual(first, second)
+        self.assertEqual(second, {"192.168.1.1": "1C-61-B4"})
 
     def test_refresh_after_ttl(self):
         with mock.patch.object(discover, "arp_table",
                                return_value={"192.168.1.1": "1C-61-B4"}) as m:
-            discover.arp_table_cached(max_age=0)
-            discover.arp_table_cached(max_age=0)
+            discover.arp_table_cached(max_age=5)
+            self.assertTrue(self._wait_idle())
+            discover._ARP_CACHE["at"] = time.time() - 10
+            discover.arp_table_cached(max_age=5)
+            self.assertTrue(self._wait_idle())
         self.assertEqual(m.call_count, 2, "ARP refreshes once the TTL expires")
+
+    def test_poll_does_not_wait_for_arp_refresh(self):
+        def slow_arp():
+            time.sleep(1.0)
+            return {"192.168.1.1": "1C-61-B4"}
+
+        with mock.patch.object(discover, "arp_table", side_effect=slow_arp):
+            discover._ARP_CACHE["at"] = 0.0
+            t0 = time.time()
+            table = discover.arp_table_cached(max_age=5)
+            elapsed = time.time() - t0
+        self.assertLess(elapsed, 0.5, "poll must return before the ARP subprocess")
+        self.assertEqual(table, {}, "poll serves the last table while refreshing")
 
 
 if __name__ == "__main__":

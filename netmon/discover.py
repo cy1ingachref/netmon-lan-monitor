@@ -418,25 +418,37 @@ def arp_table() -> dict:
 
 
 _ARP_LOCK = threading.Lock()
-_ARP_CACHE = {"at": 0.0, "table": {}}
+_ARP_CACHE = {"at": 0.0, "table": {}, "refreshing": False}
 
 
 def arp_table_cached(max_age: float = 5.0) -> dict:
-    """ARP table with a short TTL.
+    """ARP table with a short TTL, refreshed off the request path.
 
     `arp -a` is a subprocess and can stall for seconds when the cache is
-    being rebuilt. UI polls every second must not pay that; refresh at most
-    every `max_age` seconds and serve the last good table in between.
+    rebuilt. UI polls every second must never pay that: when the TTL
+    expires, return the last table immediately and refresh it in a daemon
+    thread. The next poll sees the fresh table; a failed refresh retries
+    on the following call.
     """
     now = time.time()
-    if now - _ARP_CACHE["at"] >= max_age:
-        with _ARP_LOCK:
-            if now - _ARP_CACHE["at"] >= max_age:
-                try:
-                    _ARP_CACHE["table"] = arp_table()
-                except Exception:
-                    pass
+    start_refresh = False
+    with _ARP_LOCK:
+        if (now - _ARP_CACHE["at"] >= max_age
+                and not _ARP_CACHE["refreshing"]):
+            _ARP_CACHE["refreshing"] = True
+            start_refresh = True
+    if start_refresh:
+        def _refresh():
+            try:
+                table = arp_table()
+            except Exception:
+                table = _ARP_CACHE["table"]
+            with _ARP_LOCK:
+                _ARP_CACHE["table"] = table
                 _ARP_CACHE["at"] = time.time()
+                _ARP_CACHE["refreshing"] = False
+        threading.Thread(target=_refresh, name="arp-cache",
+                         daemon=True).start()
     return _ARP_CACHE["table"]
 
 

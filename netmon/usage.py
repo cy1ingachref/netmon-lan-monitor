@@ -601,12 +601,12 @@ def ingest_records(records, my_ip: str = "", gateway_ip: str = ""):
     save_usage()
 
 
-def snapshot(devices: dict = None) -> list:
+def snapshot(devices: dict = None, sync: bool = True) -> list:
     """Return a list of devices with totals + live rates, sorted by usage."""
     now = time.time()
     with _LOCK:
         _ensure_loaded_locked()
-        _sync_devices_locked(force=True)
+        _sync_devices_locked(force=sync)
         if devices is None:
             devices = _CACHED_DEVICES
         db = devices or {}

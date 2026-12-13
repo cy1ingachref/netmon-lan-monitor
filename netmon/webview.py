@@ -697,7 +697,7 @@ class _H(BaseHTTPRequestHandler):
                 # Poll path: use the usage engine's own device cache/DB.
                 # The live discovery load adds seconds to this endpoint,
                 # which the UI polls every second.
-                rows = _online_usage_rows(_lan_usage_rows(usage.snapshot()))
+                rows = _online_usage_rows(_lan_usage_rows(usage.snapshot(sync=False)))
             except Exception:
                 rows = []
             self._send(json.dumps(rows).encode("utf-8"), "application/json")

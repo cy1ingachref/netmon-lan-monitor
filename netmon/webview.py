@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import json
+import socket
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,23 @@ DEVICES_DB = os.path.join(_HERE, "devices.json")
 ALERTS_LOG = os.path.join(_HERE, "alerts.log")
 
 from netmon import discover, usage
+
+
+def _local_ip():
+    """Local IPv4 via a UDP route lookup (no subprocess, no cache expiry).
+
+    detect_self() runs ipconfig/route and can take seconds; the 1s UI poll
+    must not pay that. Only the self IP is needed here.
+    """
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:
+        return ""
 
 
 def _read_devices():
@@ -224,7 +242,7 @@ def _online_usage_rows(rows, max_idle=300):
     except Exception:
         live = set()
     try:
-        live.add(_cached_self()[0] or "")
+        live.add(_local_ip() or _cached_self()[0] or "")
     except Exception:
         pass
     now = time.time()

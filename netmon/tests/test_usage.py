@@ -4,9 +4,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netmon import usage
+from netmon import capture
 
 
 class UsageTest(unittest.TestCase):
@@ -142,6 +144,58 @@ class UsageTest(unittest.TestCase):
         rows = [u for u in usage.snapshot({}) if u["ip"] == "192.168.1.50"]
         self.assertEqual(len(rows), 1, "one IP must render as one device")
         self.assertEqual(rows[0]["tx_total"], 350, "totals must be merged")
+
+    def test_packet_timestamp_used_for_rate_window(self):
+        """A packet delivered late must still be billed to its capture time."""
+        gw = "192.168.1.1"
+        old_ts = time.time() - 100
+        usage.ingest_record(self.rec("192.168.1.50", "8.8.8.8", 1000,
+                                    "aa:bb:cc:dd:ee:01"),
+                            gateway_ip=gw, ts=old_ts)
+        u = self.rows()["192.168.1.50"]
+        self.assertEqual(u["tx_total"], 1000)
+        self.assertEqual(u["tx_rate"], 0.0,
+                         "a 100s-old packet must not count in the current 5s rate")
+
+    def test_snapshot_does_not_call_arp_table_under_lock(self):
+        """/api/usage must not block on `arp -a` while holding the usage lock."""
+        gw = "192.168.1.1"
+        devices = {
+            "aa:bb:cc:dd:ee:01": {
+                "ip": "192.168.1.50", "mac": "aa:bb:cc:dd:ee:01",
+                "name": "laptop", "vendor": "", "role": "",
+            },
+            "1c:2b:3a:4d:5e:6f": {
+                "ip": gw, "mac": "1c:2b:3a:4d:5e:6f",
+                "name": "Router", "vendor": "", "role": "gateway",
+            },
+        }
+        usage.ingest_record(self.rec("192.168.1.50", "8.8.8.8", 100,
+                                    "aa:bb:cc:dd:ee:01"), gateway_ip=gw)
+        with mock.patch.object(usage, "_read_devices_db", return_value=devices), \
+             mock.patch.object(usage, "_gateway", return_value=gw), \
+             mock.patch("netmon.discover.arp_table",
+                        side_effect=AssertionError("arp_table under lock")):
+            rows = self.rows()
+        self.assertIn("192.168.1.50", rows)
+        self.assertGreater(rows["192.168.1.50"]["tx_total"], 0)
+
+
+class CaptureLengthTest(unittest.TestCase):
+    def test_usage_length_is_ip_len_not_frame_len(self):
+        self.assertEqual(capture.TSHARK_FIELDS[20], "ip.len")
+        # index 20 is ip.len; the old frame.len column was 1514 here.
+        cols = [
+            "1", "aa:bb:cc:dd:ee:01", "ff:ff:ff:ff:ff:ff", "0.001",
+            "192.168.1.50", "8.8.8.8", "64", "TCP", "6",
+            "1234", "80", "0", "0",
+            "", "", "", "", "", "", "",
+            "1000",
+            "", "", "", "", "", "", "", "1514",
+        ]
+        rec = capture._parse_tshark_row("\t".join(cols), "192.168.1.23")
+        self.assertEqual(rec["length"], 1000)
+
 
     def test_format_bytes(self):
         self.assertEqual(usage.format_bytes(0), "0 B")

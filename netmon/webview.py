@@ -219,7 +219,8 @@ def _online_usage_rows(rows, max_idle=300):
     """
     try:
         from netmon import discover as _disc
-        live = set((_disc.arp_table() or {}).keys())
+        arp = getattr(_disc, "arp_table_cached", _disc.arp_table)
+        live = set((arp() or {}).keys())
     except Exception:
         live = set()
     try:

@@ -2,6 +2,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netmon import discover
@@ -156,6 +157,27 @@ class BulkUpsertTest(unittest.TestCase):
         self.assertEqual(len(db), 1, "MAC-primary key keeps one entry across IP change")
         only = next(iter(db.values()))
         self.assertEqual(only["ip"], "192.168.1.77")
+
+
+class TestArpTableCache(unittest.TestCase):
+    def setUp(self):
+        discover._ARP_CACHE["at"] = 0.0
+        discover._ARP_CACHE["table"] = {}
+
+    def test_refresh_at_most_once_per_ttl(self):
+        with mock.patch.object(discover, "arp_table",
+                               return_value={"192.168.1.1": "1C-61-B4"}) as m:
+            first = discover.arp_table_cached(max_age=5)
+            second = discover.arp_table_cached(max_age=5)
+        self.assertEqual(m.call_count, 1, "ARP subprocess must not repeat within TTL")
+        self.assertEqual(first, second)
+
+    def test_refresh_after_ttl(self):
+        with mock.patch.object(discover, "arp_table",
+                               return_value={"192.168.1.1": "1C-61-B4"}) as m:
+            discover.arp_table_cached(max_age=0)
+            discover.arp_table_cached(max_age=0)
+        self.assertEqual(m.call_count, 2, "ARP refreshes once the TTL expires")
 
 
 if __name__ == "__main__":

@@ -417,6 +417,29 @@ def arp_table() -> dict:
     return res
 
 
+_ARP_LOCK = threading.Lock()
+_ARP_CACHE = {"at": 0.0, "table": {}}
+
+
+def arp_table_cached(max_age: float = 5.0) -> dict:
+    """ARP table with a short TTL.
+
+    `arp -a` is a subprocess and can stall for seconds when the cache is
+    being rebuilt. UI polls every second must not pay that; refresh at most
+    every `max_age` seconds and serve the last good table in between.
+    """
+    now = time.time()
+    if now - _ARP_CACHE["at"] >= max_age:
+        with _ARP_LOCK:
+            if now - _ARP_CACHE["at"] >= max_age:
+                try:
+                    _ARP_CACHE["table"] = arp_table()
+                except Exception:
+                    pass
+                _ARP_CACHE["at"] = time.time()
+    return _ARP_CACHE["table"]
+
+
 # OS guess by initial TTL (classic passive fingerprint).
 _TTL_OS = [
     (128, "Windows"), (64, "Linux/Unix"), (255, "Cisco/Network"),

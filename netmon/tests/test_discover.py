@@ -160,6 +160,29 @@ class BulkUpsertTest(unittest.TestCase):
         self.assertEqual(only["ip"], "192.168.1.77")
 
 
+class TestGatewayCache(unittest.TestCase):
+    def setUp(self):
+        discover._GW_CACHE["at"] = 0.0
+        discover._GW_CACHE["gw"] = ""
+
+    def test_gateway_cached_across_calls(self):
+        route_output = (
+            "Interface List\n"
+            " 19...  ...  Wireless LAN Wi-Fi ...\n"
+            "\n"
+            "IPv4 Route Table\n"
+            "Active Routes:\n"
+            "Network Destination        Netmask          Gateway   Interface  Metric\n"
+            "0.0.0.0                  0.0.0.0          192.168.1.1    192.168.1.13    25\n"
+        )
+        with mock.patch.object(discover, "run", return_value=route_output) as m:
+            first = discover.get_ipv4_gateway()
+            second = discover.get_ipv4_gateway()
+        self.assertEqual(first, "192.168.1.1")
+        self.assertEqual(second, "192.168.1.1")
+        self.assertEqual(m.call_count, 1, "route print must not repeat within TTL")
+
+
 class TestArpTableCache(unittest.TestCase):
     def setUp(self):
         discover._ARP_CACHE["at"] = 0.0

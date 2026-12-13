@@ -238,7 +238,25 @@ def cached_hostname(ip: str = "", mac: str = "") -> str:
     return ""
 
 
+_GW_CACHE = {"at": 0.0, "gw": ""}
+
+
 def get_ipv4_gateway() -> str | None:
+    """IPv4 gateway, cached briefly (route print costs ~1s).
+
+    Many callers (UI render, device pruning) read this on every access;
+    hitting the routing table each time stalls the page for seconds.
+    """
+    now = time.time()
+    if now - _GW_CACHE["at"] < 10.0:
+        return _GW_CACHE["gw"] or None
+    gw = _read_ipv4_gateway()
+    _GW_CACHE["at"] = now
+    _GW_CACHE["gw"] = gw or ""
+    return gw or None
+
+
+def _read_ipv4_gateway() -> str | None:
     out = run("route print -4", timeout=8)
     for line in out.splitlines():
         f = line.split()
@@ -1171,7 +1189,7 @@ def _gateway_mac_cached() -> str:
     now = time.time()
     if _GW_MAC_CACHE["gw"] == gw and now - _GW_MAC_CACHE["ts"] < 5.0:
         return _GW_MAC_CACHE["mac"]
-    mac = _norm_mac((arp_table() or {}).get(gw)) if gw else ""
+    mac = _norm_mac((arp_table_cached() or {}).get(gw)) if gw else ""
     _GW_MAC_CACHE = {"ts": now, "gw": gw, "mac": mac}
     return mac
 

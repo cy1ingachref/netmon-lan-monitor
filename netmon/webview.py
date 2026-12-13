@@ -176,6 +176,17 @@ def _refresh_lan_cidr():
         _LAN_CIDR_CACHE["cidr"] = cidr
 
 
+def _warm_caches():
+    """Fill the slow-looking caches off the request path (page load)."""
+    try:
+        discover.get_ipv4_gateway()
+        discover._current_cidr()
+        _cached_self()
+        discover.load_known_devices()
+    except Exception:
+        pass
+
+
 def _start_lan_cidr_refresher():
     with _LAN_CIDR_LOCK:
         if _LAN_CIDR_CACHE["started"]:
@@ -185,6 +196,7 @@ def _start_lan_cidr_refresher():
         while True:
             try:
                 _refresh_lan_cidr()
+                _warm_caches()
             except Exception:
                 pass
             time.sleep(5.0)
@@ -411,7 +423,7 @@ def render(iface="Wi-Fi"):
     usage_rows = []
     try:
         usage_rows = _online_usage_rows(
-            _lan_usage_rows(usage.snapshot(devices)))
+            _lan_usage_rows(usage.snapshot(devices, sync=False)))
     except Exception:
         usage_rows = []
     umap = {u.get("key"): u for u in usage_rows}

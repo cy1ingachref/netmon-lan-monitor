@@ -199,13 +199,14 @@ def _enrich_record(rec: dict, dns_q: str, sni: str, http_host: str,
     return rec
 
 
-def dissect_record(src, dst, proto, sport, dport, raw, ts=None, ttl=0) -> dict:
+def dissect_record(src, dst, proto, sport, dport, raw, ts=None, ttl=0,
+                   length=0) -> dict:
     import time
     if ts is None:
         ts = time.strftime("%H:%M:%S")
     pname = {6: "TCP", 17: "UDP", 1: "ICMP"}.get(proto, str(proto))
     info = {"ts": ts, "src": src, "dst": dst, "proto": pname,
-            "sport": sport, "dport": dport, "ttl": ttl,
+            "sport": sport, "dport": dport, "ttl": ttl, "length": length,
             "dns": "", "sni": "", "http": "", "app": "", "browser": ""}
     if proto == 17 and len(raw) > 12:
         q = dns_qname(raw)

@@ -13,6 +13,55 @@ import time
 from netmon import discover, capture, detect, report as reportmod, webview, compare
 
 
+class _Tee:
+    """Mirror writes to the console AND a log file (keeps input() usable)."""
+
+    def __init__(self, *streams):
+        self._streams = [s for s in streams if s is not None]
+
+    def write(self, data):
+        for s in self._streams:
+            try:
+                s.write(data)
+                s.flush()
+            except Exception:
+                pass
+        return len(data) if data else 0
+
+    def flush(self):
+        for s in self._streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        return self._streams[0].fileno() if self._streams else -1
+
+
+def _tee_to_file(path):
+    """Duplicate stdout/stderr into `path` so a failed whole-LAN start is not
+    lost when the console window closes. The console output stays visible, so
+    the typed authorization prompt still works."""
+    try:
+        f = open(path, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        return None
+    header = (f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} "
+              f"whole-lan start =====\n")
+    try:
+        f.write(header)
+        f.flush()
+    except Exception:
+        pass
+    sys.stdout = _Tee(sys.__stdout__, f)
+    sys.stderr = _Tee(sys.__stderr__, f)
+    return f
+
+
 def _pcap():
     return capture.PCAP_FILE
 
@@ -134,8 +183,8 @@ def _run_whole_lan(ip, gw, devices, args, cidr):
     if not arpspoof.confirm_authorization(cidr or "your LAN"):
         print("[!] authorization not confirmed. Aborting (no spoof performed).")
         return
-    gw_mac = discover.mac_of(devices.get(gw)) or "?"
-    attacker_mac = discover.mac_of(devices.get(ip)) or _self_mac(ip)
+    gw_mac = _resolve_mac(devices.get(gw), gw)
+    attacker_mac = _resolve_mac(devices.get(ip), ip)
     # Guard: a missing MAC would crash scapy inside run_arpspoof.
     if "?" in (gw_mac, attacker_mac):
         print("[!] cannot resolve required MAC addresses (gw=%s, self=%s); aborting."
@@ -191,9 +240,61 @@ def _run_whole_lan(ip, gw, devices, args, cidr):
 
 def _self_mac(ip):
     try:
-        return discover.arp_table().get(ip, "?")
+        m = discover.arp_table().get(ip, "?")
+    except Exception:
+        m = "?"
+    if m and m != "?":
+        return m
+    # Windows keeps no ARP row for our own IP; ask the adapter directly.
+    try:
+        return discover.local_mac(ip)
     except Exception:
         return "?"
+
+
+def _resolve_mac(entry, ip):
+    """Best MAC for a device entry; falls back to the local adapter / ARP."""
+    m = discover.mac_of(entry) if entry else "?"
+    if not m or m == "?":
+        m = _self_mac(ip)
+    return m
+
+
+def _discover_once(router_cfg=None):
+    """Refresh the device inventory (ARP + ping + passive ARP + router DHCP)."""
+    cfg = router_cfg or {}
+    ip, mask, iface, gw, cidr = discover.detect_self()
+    if cfg.get("fetch") and gw:
+        try:
+            from netmon import router_fetch
+            n = router_fetch.fetch_router_dhcp(
+                router_ip=gw, username=cfg.get("user", "admin"),
+                password=cfg.get("pass", "admin"),
+                router_url=cfg.get("url"))
+            if n:
+                print(f"[+] router DHCP pull: {n} client(s) -> router_clients.txt")
+        except Exception as e:
+            print(f"[!] router DHCP pull failed: {e}")
+    found = discover.discover(cidr or "")
+    found = discover.merge_router_devices(found, cidr or "")
+    # Drop entries that belong to other interfaces (VMware/WSL/Docker) - they
+    # share this PC's ARP table but are not devices on the router's network.
+    if cidr:
+        found = discover.filter_by_ip_similarity(found, cidr)
+    found = discover.tag_gateway(found, gw)
+    discover.log_new_devices(found, cidr or "")
+    # Learn real host names (the ones phones/laptops actually advertise) and
+    # look up the stragglers in the background - never block this scan.
+    try:
+        from netmon import names
+        names.refresh(found)
+    except Exception:
+        pass
+    try:
+        detect.learn_baseline(found, cidr or "")
+    except Exception:
+        pass
+    return found, ip, iface, gw, cidr
 
 
 def cmd_web(args):
@@ -206,12 +307,35 @@ def cmd_web(args):
         whole_lan_running = capture.is_whole_lan_active()
     except Exception:
         pass
+    router_cfg = {
+        "fetch": bool(getattr(args, "fetch_router", False)
+                      or (os.environ.get("NETMON_ROUTER_USER")
+                          and os.environ.get("NETMON_ROUTER_PASS"))),
+        "user": (getattr(args, "router_user", None)
+                 or os.environ.get("NETMON_ROUTER_USER") or "admin"),
+        "pass": (getattr(args, "router_pass", None)
+                 or os.environ.get("NETMON_ROUTER_PASS") or "admin"),
+        "url": getattr(args, "router_url", None) or os.environ.get("NETMON_ROUTER_URL"),
+    }
+
+    def _rescan_loop():
+        """Keep the device grid fresh while the UI is open."""
+        while True:
+            time.sleep(60)
+            try:
+                _discover_once(router_cfg)
+            except Exception:
+                pass
 
     if args.whole_lan:
         # ---- GATED whole-LAN mode: this is the "see every device by default" path.
         # It REQUIRES administrator (Windows blocks ARP-spoof otherwise) and a
         # typed authorization, performed at the CONSOLE before the server starts —
         # the web surface itself never exposes the ARP-spoof.
+        _tee_to_file(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "netmon_whole_lan.log"))
+        print(f"[*] whole-lan preflight: admin={arpspoof.is_admin()}")
         if not arpspoof.is_admin():
             print("[!] WHOLE-LAN monitor requires Administrator.")
             print("    Re-launch this command from an elevated (Run as Administrator) prompt.")
@@ -226,17 +350,22 @@ def cmd_web(args):
             return
         # authorized: discover clients, resolve MACs, start the ARP-spoof MITM as
         # a background thread (restores ARP on exit). Then serve the localhost UI.
-        devices = discover.discover(cidr or "")
-        devices = discover.merge_router_devices(devices, cidr or "")
+        found, ip, iface, gw, cidr = _discover_once(router_cfg)
+        devices = found
         discover.tag_gateway(devices, gw)
-        gw_mac = discover.mac_of(devices.get(gw)) or "?"
-        attacker_mac = discover.mac_of(devices.get(ip)) or _self_mac(ip)
+        gw_mac = _resolve_mac(devices.get(gw), gw)
+        attacker_mac = _resolve_mac(devices.get(ip), ip)
         if "?" in (gw_mac, attacker_mac):
             print(f"[!] cannot resolve required MACs (gw={gw_mac}, self={attacker_mac}); aborting.")
             return
-        # clients must be {ip: mac_string}; skip gateway + self (already handled).
+        print(f"[*] gateway {gw} @ {gw_mac}; this PC {ip} @ {attacker_mac}")
+        # clients must be {ip: mac_string}; skip gateway + self (already handled)
+        # and never spoof addresses belonging to another interface (VMware,
+        # WSL, Docker, the wired NIC) that merely share this host's ARP table.
+        lan_devices = (discover.filter_by_ip_similarity(devices, cidr)
+                       if cidr else devices)
         clients = {}
-        for k, v in devices.items():
+        for k, v in lan_devices.items():
             if k in (ip, gw):
                 continue
             m = discover.mac_of(v)
@@ -245,46 +374,70 @@ def cmd_web(args):
         if not clients:
             print("[!] no other LAN clients discovered to monitor.")
             return
+        print(f"[*] starting authorized ARP-spoof for {len(clients)} client(s) on "
+              f"{cidr or 'LAN'} via {iface}")
         stop_ev = threading.Event()
         threading.Thread(
             target=arpspoof.run_arpspoof,
             args=(gw, gw_mac, clients, attacker_mac),
             kwargs={"duration": 0, "stop_event": stop_ev, "iface": iface},
             daemon=True).start()
-        capture.set_whole_lan_active(True)
-        webview._WHOLE_LAN_MODE = True
-        # Auto-start a CONTINUOUS whole-LAN capture so the user just opens
-        # localhost and sees every device's packets live (no extra clicks).
+        # Verify the spoof loop ACTUALLY engaged before claiming whole-LAN.
+        # A missing scapy/Npcap or a sendp failure must fall back to host-only
+        # instead of showing a false "WHOLE-LAN ACTIVE" banner. Requiring one
+        # full cycle (not just active=True) proves sendp did not throw.
+        spoof_ok = False
+        for _ in range(60):
+            st = arpspoof.status()
+            if st.get("error") or int(st.get("cycles", 0) or 0) >= 1:
+                break
+            time.sleep(0.25)
+        st = arpspoof.status()
+        spoof_ok = bool(st.get("active")) and int(st.get("cycles", 0) or 0) >= 1
+        print(f"[*] spoof status: active={st.get('active')} "
+              f"cycles={st.get('cycles')} error={st.get('error') or '-'}")
+        if spoof_ok:
+            print(f"[+] ARP-spoof engaged: {len(clients)} client(s), "
+                  f"gateway {gw_mac}, attacker {attacker_mac}")
+        else:
+            webview._SPOOF_ERROR = st.get("error") or "ARP-spoof did not start"
+            print(f"[!] ARP-spoof did NOT start: {webview._SPOOF_ERROR}")
+            print("    Falling back to HOST-ONLY capture (only this PC's usage counts).")
+        capture.set_whole_lan_active(spoof_ok)
+        webview._WHOLE_LAN_MODE = spoof_ok
+        # Auto-start a CONTINUOUS capture so the user just opens localhost and
+        # sees live packets + usage (no extra clicks).
         def _auto_feed():
             fip, _, fiface, _, fcidr = discover.detect_self()
             discover.log_new_devices(devices, fcidr or "")
             detect.learn_baseline(devices, fcidr or "")
-            t = threading.Thread(target=webview._capture_job,
-                                 args=(0, fip, fiface, False, True, True),
-                                 daemon=True)
-            webview._current_job["thread"] = t
-            t.start()
+            with webview._job_lock:
+                webview._current_job["type"] = "capture"
+                t = threading.Thread(target=webview._capture_job,
+                                     args=(0, fip, fiface, False, True, spoof_ok),
+                                     daemon=True)
+                webview._current_job["thread"] = t
+                t.start()
         threading.Thread(target=_auto_feed, daemon=True).start()
-        print(f"[*] WHOLE-LAN monitor authorized on {cidr or 'LAN'} "
-              f"(gateway {gw}); serving localhost UI on :{args.port}")
+        threading.Thread(target=_rescan_loop, daemon=True).start()
+        mode = "WHOLE-LAN" if spoof_ok else "host-only (spoof failed)"
+        print(f"[*] {mode} monitor on {cidr or 'LAN'} (gateway {gw}); "
+              f"serving localhost UI on :{args.port}")
         print(f"[*] open http://localhost:{args.port} — captures ALL devices continuously.")
         try:
             webview.run_web(port=args.port)
         finally:
             stop_ev.set()
             capture.set_whole_lan_active(False)
+        return
 
     if whole_lan_running:
         print("[*] detected active WHOLE-LAN capture -> visualizing its live feed (no new capture started)")
     elif args.with_demo:
         def _feed():
-            feed_ip, _, _, feed_gw, feed_cidr = discover.detect_self()
-            capture.clear_artifacts()
+            capture.clear_artifacts(keep_devices=True)
             # initial discovery (device list rarely changes mid-demo)
-            found = discover.discover(feed_cidr or "")
-            found = discover.merge_router_devices(found, feed_cidr or "")
-            discover.log_new_devices(found, feed_cidr or "")
-            detect.learn_baseline(found, feed_cidr or "")
+            found, feed_ip, _, _, feed_cidr = _discover_once(router_cfg)
             last_discover = time.time()
             while True:
                 if capture.tshark_path():
@@ -299,13 +452,31 @@ def cmd_web(args):
                                         iface=args.iface)
                 # decouple discovery from capture: re-sweep only every ~2 min
                 if time.time() - last_discover > 120:
-                    found = discover.discover(feed_cidr or "")
-                    found = discover.merge_router_devices(found, feed_cidr or "")
-                    discover.log_new_devices(found, feed_cidr or "", None)
+                    found, _, _, _, _ = _discover_once(router_cfg)
                     last_discover = time.time()
                 time.sleep(5)  # don't re-sweep/refetch-router immediately
         threading.Thread(target=_feed, daemon=True).start()
         print(f"[*] demo capture feeding UI ({(args.seconds or 30)}s)...")
+    else:
+        # Zero-click mode: discover the LAN (incl. router DHCP when configured),
+        # keep it fresh, then start a continuous host-only capture so the packet
+        # feed and this PC's usage are live immediately.
+        def _bootstrap():
+            found, bip, biface, _, _ = _discover_once(router_cfg)
+            print(f"[+] device inventory: {len(found)} device(s) "
+                  f"(rescan every 60s)")
+            with webview._job_lock:
+                if (webview._current_job["type"] is None
+                        and not capture.is_whole_lan_active()):
+                    webview._current_job["type"] = "capture"
+                    t = threading.Thread(
+                        target=webview._capture_job,
+                        args=(0, bip, biface, False, True, False),
+                        daemon=True)
+                    webview._current_job["thread"] = t
+                    t.start()
+            _rescan_loop()
+        threading.Thread(target=_bootstrap, daemon=True).start()
     webview.run_web(port=args.port)
 
 
@@ -381,6 +552,15 @@ def build_parser():
                    help="WHOLE-LAN continuous monitor: authorized ARP-spoof so the "
                         "localhost UI sees EVERY device's packets (requires admin + "
                         "typed YES-I-AM-AUTHORIZED; restores ARP on exit)")
+    w.add_argument("--fetch-router", action="store_true",
+                   help="pull the router DHCP client list at startup/rescan (read-only; "
+                        "use --router-user/--router-pass, or NETMON_ROUTER_USER/PASS)")
+    w.add_argument("--router-user", default=None,
+                   help="router admin username for --fetch-router (default: admin)")
+    w.add_argument("--router-pass", default=None,
+                   help="router admin password for --fetch-router (default: admin)")
+    w.add_argument("--router-url", default=None,
+                   help="optional override URL to probe for the router DHCP table")
     w.add_argument("seconds", nargs="?", type=int, default=0)
     w.add_argument("--iface", help="capture interface (e.g. 'Wi-Fi'); auto-picks WLAN if omitted")
     w.set_defaults(func=cmd_web)

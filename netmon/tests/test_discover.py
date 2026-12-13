@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netmon import discover
 
 
@@ -17,8 +17,9 @@ class TestDeviceKey(unittest.TestCase):
         self.assertEqual(discover.device_key("", "10.0.0.9"), "10.0.0.9")
 
     def test_real_mac_upper(self):
+        # Canonical separator is "-" (matches devices.json keys / Windows ARP).
         self.assertEqual(discover.device_key("9c:95:61:xx:xx:xx", "192.168.1.7"),
-                         "9C:95:61:XX:XX:XX")
+                         "9C-95-61-XX-XX-XX")
 
     def test_two_unknown_macs_distinct(self):
         a = discover.device_key("?", "192.168.1.5")
@@ -58,6 +59,20 @@ class TestCidr(unittest.TestCase):
         self.assertEqual(rng, [])
 
 
+class TestBoundedScan(unittest.TestCase):
+    def test_huge_subnet_is_not_fully_swept(self):
+        # A /16 has 65534 hosts; pinging all of them made the UI never open.
+        hosts = discover.bounded_scan_hosts("172.16.39.171/16", max_hosts=1024)
+        self.assertLessEqual(len(hosts), 1024)
+        self.assertGreater(len(hosts), 0)
+        self.assertTrue(all(h.startswith("172.16.") for h in hosts))
+
+    def test_small_subnet_unchanged(self):
+        hosts = discover.bounded_scan_hosts("192.168.1.0/24")
+        self.assertIn("192.168.1.1", hosts)
+        self.assertIn("192.168.1.254", hosts)
+
+
 class TestTagGateway(unittest.TestCase):
     def test_role_tagged(self):
         devs = {"192.168.1.1": "1C:61:B4:3F:CF:E8", "192.168.1.5": "aa:bb:cc:dd:ee:ff"}
@@ -79,15 +94,9 @@ class PlaceholderMacUpgradeTest(unittest.TestCase):
         self._tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         self._tf.close()
         discover.DEVICES_DB = self._tf.name
-        # Mock resolve_name to avoid network probes (nbtstat / reverse DNS)
-        # that hang on Linux CI runners.
-        from unittest.mock import patch
-        self._name_patcher = patch.object(discover, 'resolve_name', return_value='')
-        self._name_patcher.start()
 
     def tearDown(self):
         discover.DEVICES_DB = self._bak
-        self._name_patcher.stop()
         try:
             import os
             os.remove(self._tf.name)
@@ -118,15 +127,9 @@ class BulkUpsertTest(unittest.TestCase):
         self._tf.close()
         discover.DEVICES_DB = self._tf.name
         discover._last_bulk_flush = 0.0
-        # Mock resolve_name to avoid network probes (nbtstat / reverse DNS)
-        # that hang on Linux CI runners.
-        from unittest.mock import patch
-        self._name_patcher = patch.object(discover, 'resolve_name', return_value='')
-        self._name_patcher.start()
 
     def tearDown(self):
         discover.DEVICES_DB = self._bak
-        self._name_patcher.stop()
         try:
             import os
             os.remove(self._tf.name)

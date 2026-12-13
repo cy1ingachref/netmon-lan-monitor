@@ -51,11 +51,18 @@ def is_whole_lan_active() -> bool:
     return os.path.exists(WHOLE_LAN_MARKER)
 
 
-def clear_artifacts():
-    """Delete stale capture/scan artifacts so a new run starts clean
-    (old packets/devices/alerts no longer pollute the live view)."""
-    for p in (PACKETS_LOG, PCAP_FILE, DEVICES_DB, DEVICES_LOG,
-              ALERTS_LOG, BASELINE, REPORT, WHOLE_LAN_MARKER):
+def clear_artifacts(keep_devices: bool = False):
+    """Delete stale capture artifacts so a new run starts clean.
+
+    `keep_devices=True` preserves the discovered-device DB (and therefore the
+    UI device grid) when a capture is (re)started from the web console. Clearing
+    it there used to wipe the router's device list the moment capture began.
+    """
+    stale = [PACKETS_LOG, PCAP_FILE, DEVICES_LOG,
+             ALERTS_LOG, BASELINE, REPORT, WHOLE_LAN_MARKER]
+    if not keep_devices:
+        stale.append(DEVICES_DB)
+    for p in stale:
         try:
             if os.path.exists(p):
                 os.remove(p)
@@ -64,6 +71,7 @@ def clear_artifacts():
 
 
 from . import dissect
+from . import usage
 
 
 # ---------------------------------------------------------------------------
@@ -131,14 +139,30 @@ def _resolve_iface(explicit=None, my_ip=""):
     prefer the one carrying our LAN IP, then a Wi-Fi/WLAN keyword match, then
     the first real interface. Returns a string both backends can use.
     """
-    if explicit:
-        return explicit
     ts_if = _tshark_ifaces()  # {idx: desc}
     # Build a searchable list: (candidate_string, description_lower)
     cands = []
     for idx, desc in ts_if.items():
         cands.append((idx, desc.lower()))
         cands.append((desc, desc.lower()))  # tshark also accepts the name
+    if explicit:
+        # The OS adapter name ("Wireless LAN Wi-Fi") is NOT what tshark -i
+        # accepts; map it onto tshark's own interface index/description.
+        ex = str(explicit).strip()
+        if ex in ts_if:
+            return ex
+        exl = ex.lower()
+        for c, dl in cands:
+            if dl == exl:
+                return c
+        for c, dl in cands:
+            if exl in dl or dl in exl:
+                return c
+        if any(k in exl for k in ("wi-fi", "wifi", "wlan", "wireless")):
+            for c, dl in cands:
+                if "wi-fi" in dl or "wlan" in dl or "wireless" in dl:
+                    return c
+        return ex
     # 1) interface whose description contains our LAN IP wins (most reliable)
     if my_ip:
         want = my_ip.replace(".", "")
@@ -185,7 +209,11 @@ TSHARK_FIELDS = [
     "dns.qry.name", "dns.resp.name",
     "tls.handshake.extensions_server_name",
     "http.host", "http.request.method", "http.user_agent",
-    "tcp.flags",
+    "tcp.flags", "frame.len",
+    # --- host-name fields (appended so earlier indices never shift) ---
+    "dhcp.option.hostname", "dhcp.fqdn.name", "dhcp.hw.mac_addr",
+    "dhcp.ip.your", "nbns.name", "nbns.flags.response",
+    "dns.a", "dns.resp.name",
 ]
 # Tab separator: it NEVER appears inside valid dissector output, so a protocol
 # that yields multiple values cannot shift our column layout.
@@ -219,6 +247,23 @@ def _parse_tshark_row(line: str, my_ip: str) -> dict | None:
     sni = g(15)
     http_host = g(16); http_method = g(17); http_ua = g(18)
     flags = g(19)
+    try:
+        length = int(g(20)) if g(20) else 0
+    except Exception:
+        length = 0
+
+    # Host-name learning (DHCP / mDNS / NBNS). Do this BEFORE the 0.0.0.0
+    # rejection: DHCP requests come from 0.0.0.0 and carry the device's name.
+    hn = g(21) or g(22)
+    if hn or g(25) or g(27):
+        try:
+            from netmon import names as _names
+            _names.observe(src=src, dst=dst, eth_src=eth_src,
+                           hostname=hn, mac=g(23), your_ip=g(24),
+                           nbns=g(25), nbns_resp=g(26),
+                           dns_a=g(27), dns_resp_name=g(28))
+        except Exception:
+            pass
 
     if not src or not dst or src == "0.0.0.0" or dst == "0.0.0.0":
         return None  # non-IPv4 frame (e.g. ARP/LLC) - scapy path handles those
@@ -226,7 +271,7 @@ def _parse_tshark_row(line: str, my_ip: str) -> dict | None:
     # Build a dissect-style record (same schema as dissect.dissect_record)
     rec = {"ts": ts, "src": src, "dst": dst, "eth_src": eth_src, "eth_dst": eth_dst,
            "proto": "",
-           "sport": 0, "dport": 0, "ttl": ttl,
+           "sport": 0, "dport": 0, "ttl": ttl, "length": length,
            "dns": "", "sni": "", "http": "", "app": "", "browser": "",
            "_flags": flags}
     # Normalize sport/dport across tcp/udp
@@ -265,6 +310,10 @@ def tshark_capture(seconds=20, my_ip="", iface=None, pcap_path=None,
     native_pcap = _native_path(pcap_path)
     iface = _pick_tshark_iface(iface, my_ip)
     mode = "whole-lan" if whole_lan else "host-only"
+    # A capture request that is already stopped must not start tshark or write a
+    # pcap: honor the caller's stop signal before spawning the backend.
+    if stop_event is not None and stop_event.is_set():
+        return [], None, mode
     # In continuous mode there is NO duration cap; tshark runs until stopped.
     # In timed mode we cap with -a duration:N. In whole-lan mode we also use the
     # stop_event to terminate (ARP-spoof lab is always user-interruptible).
@@ -294,6 +343,12 @@ def tshark_capture(seconds=20, my_ip="", iface=None, pcap_path=None,
     except Exception:
         pass
     seen_pairs = []  # (ip, mac) for live device registration
+    gw_ip = ""
+    try:
+        from netmon import discover as _disc
+        gw_ip = _disc.get_ipv4_gateway() or ""
+    except Exception:
+        pass
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL,
@@ -305,7 +360,15 @@ def tshark_capture(seconds=20, my_ip="", iface=None, pcap_path=None,
             if not rec:
                 continue
             records.append(rec)
-            if rec.get("eth_src") and rec.get("src"):
+            # Per-device usage accounting (bytes in/out, live rate).
+            usage.ingest_record(rec, my_ip=my_ip or "", gateway_ip=gw_ip)
+            # Register only LAN sources. Download frames carry a public source
+            # IP plus the gateway's MAC, and registering that pair used to
+            # create bogus "devices" for remote servers.
+            if (rec.get("eth_src") and rec.get("src")
+                    and usage._is_private(rec.get("src"))
+                    and rec.get("src") != gw_ip
+                    and not usage.is_forwarded_copy(rec, my_ip or "")):
                 seen_pairs.append((rec["src"], rec["eth_src"]))
             if dissect.record_interesting(rec):
                 line_txt = _fmt(rec)
@@ -361,6 +424,10 @@ def tshark_capture(seconds=20, my_ip="", iface=None, pcap_path=None,
                 seen_pairs.clear()
             except Exception:
                 pass
+        try:
+            usage.save_usage()
+        except Exception:
+            pass
     # Read back the pcap bytes we wrote (valid, openable in Wireshark)
     raw = b""
     try:
@@ -487,6 +554,12 @@ def scapy_sniff(seconds=20, my_ip="", whole_lan=False, pcap_path=None,
     print(f"[*] pcap -> {pcap_path or PCAP_FILE}")
     stats = {"pkts": 0, "apps": {}}
     records, pkts, log_f, seen_pairs = [], [], None, []
+    gw_ip = ""
+    try:
+        from netmon import discover as _disc
+        gw_ip = _disc.get_ipv4_gateway() or ""
+    except Exception:
+        pass
     stop_ev = threading.Event() if stop_event is None else stop_event
     try:
         log_f = open(PACKETS_LOG, "w", encoding="utf-8")
@@ -520,14 +593,18 @@ def scapy_sniff(seconds=20, my_ip="", whole_lan=False, pcap_path=None,
             ttl = pkt[IP].ttl
         except Exception:
             pass
-        rec = dissect.dissect_record(src, dst, proto, sport, dport, raw, ttl=ttl)
+        rec = dissect.dissect_record(src, dst, proto, sport, dport, raw, ttl=ttl,
+                                     length=len(pkt))
         rec["direction"] = _direction(src, dst, my_ip)
         rec["eth_src"] = eth_src
         rec["eth_dst"] = eth_dst
         records.append(rec)
         pkts.append(pkt)
         stats["pkts"] += 1
-        if eth_src and src:
+        usage.ingest_record(rec, my_ip=my_ip or "", gateway_ip=gw_ip)
+        if (eth_src and src and usage._is_private(src)
+                and src != gw_ip
+                and not usage.is_forwarded_copy(rec, my_ip or "")):
             seen_pairs.append((src, eth_src))
         if dissect.record_interesting(rec):
             line = _fmt(rec)
@@ -581,6 +658,10 @@ def scapy_sniff(seconds=20, my_ip="", whole_lan=False, pcap_path=None,
                 seen_pairs.clear()
             except Exception:
                 pass
+        try:
+            usage.save_usage()
+        except Exception:
+            pass
     out = pcap_path or PCAP_FILE
     try:
         if pkts:

@@ -11,6 +11,8 @@ _t_dev.json
 _t.txt
 router_clients.txt
 vendor_overrides.json
+hostnames.json
+usage.json
 __pycache__/
 *.pyc
 

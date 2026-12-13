@@ -81,6 +81,16 @@ class NamesTest(unittest.TestCase):
         names._flush(force=True)
         self.assertEqual(names._load()["ip"]["172.16.39.84"], "Living Room TV")
 
+    def test_mdns_prefers_actual_host_over_service_instance(self):
+        # The device's A/PTR hostname is the real name; a service instance
+        # such as "Living Room TV._androidtvremote2..." is a separate label.
+        names.observe(
+            src="172.16.39.84", dns_a="172.16.39.84",
+            dns_resp_name=("Living Room TV._androidtvremote2._tcp.local,"
+                           "Android-2.local"))
+        names._flush(force=True)
+        self.assertEqual(names._load()["ip"]["172.16.39.84"], "Android-2")
+
     def test_mdns_service_type_does_not_name_device(self):
         names.observe(src="172.16.39.84", dns_a="172.16.39.84",
                       dns_resp_name="_googlecast._tcp.local")

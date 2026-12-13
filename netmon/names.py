@@ -50,8 +50,8 @@ _LOOKUP_RUNNING = False
 
 # Source priority. A DHCP client name or a NetBIOS/LLMNR answer is more
 # authoritative than a passive mDNS/PTR name; reverse DNS is the weakest.
-_SOURCE_RANK = {"dhcp": 5, "nbns": 4, "mdns_friendly": 4, "mdns_instance": 3,
-                "llmnr": 3, "mdns": 2, "rdns": 1}
+_SOURCE_RANK = {"dhcp": 5, "nbns": 4, "mdns": 4, "llmnr": 3,
+                "mdns_friendly": 3, "mdns_instance": 2, "rdns": 1}
 
 # Labels that say "a device" but not which device. A specific name from a
 # higher-priority source should replace them; a random mDNS UUID should not.
@@ -263,7 +263,10 @@ def _mdns_candidates(raw: str):
             continue
         nm = _clean(p)
         if nm:
-            src = "mdns_friendly" if _mdns_friendly(nm) else "mdns"
+            # A bare DNS name in the answer is the device's A/PTR hostname,
+            # not a service instance. Keep it separate so the real hostname
+            # wins over a friendly service label.
+            src = "mdns"
             key = (nm, src)
             if key not in seen:
                 seen.add(key)
@@ -271,14 +274,31 @@ def _mdns_candidates(raw: str):
     return out
 
 
+def _mdns_candidate_score(name: str, source: str) -> int:
+    if source == "mdns":
+        # A/PTR hostname is the device's actual name. Keep a UUID/model blob
+        # below a friendly service instance, but don't let a location label
+        # outrank a real hostname.
+        if _looks_like_device_uuid(name):
+            return 10
+        if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*", name) and len(name) > 12:
+            return 20
+        return 100
+    if source == "mdns_friendly":
+        return 60
+    if source == "mdns_instance":
+        return 50
+    return 0
+
+
 def _mdns_best(raw: str):
     """Return the best (name, source) from an mDNS response name field."""
     cands = _mdns_candidates(raw)
     if not cands:
         return None
-    # Source rank first; within mDNS, a friendly instance beats a UUID host.
-    return max(cands, key=lambda ns: (_SOURCE_RANK.get(ns[1], 0),
-                                     1 if ns[1] == "mdns_friendly" else 0))
+    # Prefer the actual A/PTR hostname; only fall back to a service instance
+    # when the hostname is a UUID/model blob.
+    return max(cands, key=lambda ns: _mdns_candidate_score(ns[0], ns[1]))
 
 
 def _load_overrides() -> dict:

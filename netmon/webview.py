@@ -44,13 +44,24 @@ def _local_ip():
         return ""
 
 
+_DEVICES_CACHE = {"at": 0.0, "db": {}}
+_DEVICES_TTL = 5.0
+
+
 def _read_devices():
-    # Use the discovery loader (not raw JSON) so names learned by names.py /
-    # reverse DNS are overlaid at render time.
+    # Cached for the UI: the underlying loader prunes/refreshes gateway and
+    # ARP data and can take seconds. Capture/scan paths call
+    # discover.load_known_devices() directly for fresh writes.
+    now = time.time()
+    if now - _DEVICES_CACHE["at"] < _DEVICES_TTL and _DEVICES_CACHE["db"]:
+        return _DEVICES_CACHE["db"]
     try:
-        return discover.load_known_devices()
+        db = discover.load_known_devices()
     except Exception:
-        return {}
+        db = {}
+    _DEVICES_CACHE["at"] = now
+    _DEVICES_CACHE["db"] = db
+    return db
 
 
 def _read_alerts():
@@ -149,17 +160,26 @@ _self_cache = {"ts": 0.0, "val": (None, None, None, None, None)}
 _SELF_CACHE_TTL = 5.0
 
 
-def _cached_self():
-    now = time.time()
-    if now - _self_cache["ts"] < _SELF_CACHE_TTL and _self_cache["val"][0]:
-        return _self_cache["val"]
+def _refresh_self():
+    """Recompute and store the local tuple; never called on the poll path."""
     try:
         val = discover.detect_self()
     except Exception:
         val = (None, None, None, None, None)
-    _self_cache["ts"] = now
+    _self_cache["ts"] = time.time()
     _self_cache["val"] = val
     return val
+
+
+def _cached_self():
+    # Last known value wins once computed: the refresher keeps it current,
+    # and a request must never pay for detect_self()/ipconfig.
+    if _self_cache["val"][0]:
+        return _self_cache["val"]
+    try:
+        return _refresh_self()
+    except Exception:
+        return (None, None, None, None, None)
 
 
 _LAN_CIDR_LOCK = threading.Lock()
@@ -181,8 +201,9 @@ def _warm_caches():
     try:
         discover.get_ipv4_gateway()
         discover._current_cidr()
-        _cached_self()
-        discover.load_known_devices()
+        _refresh_self()
+        _DEVICES_CACHE["db"] = discover.load_known_devices()
+        _DEVICES_CACHE["at"] = time.time()
     except Exception:
         pass
 
@@ -423,7 +444,7 @@ def render(iface="Wi-Fi"):
     usage_rows = []
     try:
         usage_rows = _online_usage_rows(
-            _lan_usage_rows(usage.snapshot(devices, sync=False)))
+            _lan_usage_rows(usage.snapshot_cached()))
     except Exception:
         usage_rows = []
     umap = {u.get("key"): u for u in usage_rows}

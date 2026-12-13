@@ -694,8 +694,10 @@ class _H(BaseHTTPRequestHandler):
             self._send(json.dumps(packets_json(500)).encode("utf-8"), "application/json")
         elif path == "/api/usage":
             try:
-                rows = _online_usage_rows(_lan_usage_rows(
-                    usage.snapshot(_lan_devices(_read_devices()))))
+                # Poll path: use the usage engine's own device cache/DB.
+                # The live discovery load adds seconds to this endpoint,
+                # which the UI polls every second.
+                rows = _online_usage_rows(_lan_usage_rows(usage.snapshot()))
             except Exception:
                 rows = []
             self._send(json.dumps(rows).encode("utf-8"), "application/json")

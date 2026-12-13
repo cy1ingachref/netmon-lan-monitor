@@ -601,6 +601,54 @@ def ingest_records(records, my_ip: str = "", gateway_ip: str = ""):
     save_usage()
 
 
+_PUBLISHED_LOCK = threading.Lock()
+_PUBLISHED = None
+_PUBLISHER = None
+_PUBLISHER_STOP = threading.Event()
+
+
+def _publish_snapshot(rows: list) -> None:
+    global _PUBLISHED
+    with _PUBLISHED_LOCK:
+        _PUBLISHED = rows
+
+
+def _start_publisher() -> None:
+    global _PUBLISHER
+    if _PUBLISHER is not None and _PUBLISHER.is_alive():
+        return
+    _PUBLISHER_STOP.clear()
+
+    def _loop():
+        while not _PUBLISHER_STOP.is_set():
+            try:
+                _publish_snapshot(snapshot(sync=False))
+            except Exception:
+                pass
+            _PUBLISHER_STOP.wait(1.0)
+
+    _PUBLISHER = threading.Thread(target=_loop, name="usage-publisher",
+                                 daemon=True)
+    _PUBLISHER.start()
+
+
+def snapshot_cached() -> list:
+    """Fast /api/usage path: return the last published snapshot.
+
+    Building a fresh snapshot takes the usage lock, which the capture thread
+    holds while refreshing device metadata (seconds on slow disks/ARP).
+    The publisher refreshes ~1/s off the poll path; the UI sees rates at most
+    a couple of seconds old while /api/usage stays flat.
+    """
+    _start_publisher()
+    with _PUBLISHED_LOCK:
+        if _PUBLISHED is not None:
+            return _PUBLISHED
+    rows = snapshot(sync=False)
+    _publish_snapshot(rows)
+    return rows
+
+
 def snapshot(devices: dict = None, sync: bool = True) -> list:
     """Return a list of devices with totals + live rates, sorted by usage."""
     now = time.time()
@@ -643,6 +691,7 @@ def snapshot(devices: dict = None, sync: bool = True) -> list:
     rows.sort(key=lambda d: (d["rx_rate"] + d["tx_rate"],
                              d["rx_total"] + d["tx_total"],
                              d.get("ip", "")), reverse=True)
+    _publish_snapshot(rows)
     return rows
 
 

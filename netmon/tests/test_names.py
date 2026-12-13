@@ -95,6 +95,13 @@ class NamesTest(unittest.TestCase):
         names._flush(force=True)
         self.assertEqual(names.name_for("172.16.39.84"), "Living Room TV")
 
+    def test_discover_cached_hostname_uses_override(self):
+        from netmon import discover
+        names.set_name_override(ip="192.168.1.15", name="Living Room TV")
+        self.assertEqual(
+            discover.cached_hostname("192.168.1.15", "9c:95:61:dd:a4:ee"),
+            "Living Room TV")
+
     def test_nbns_query_is_not_a_hostname(self):
         names.observe(src="172.16.39.156", nbns="WPAD<00>", nbns_resp="False")
         names._flush(force=True)

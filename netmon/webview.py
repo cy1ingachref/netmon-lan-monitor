@@ -162,12 +162,44 @@ def _cached_self():
     return val
 
 
-def _lan_cidr():
-    """CIDR of the interface that reaches the router (e.g. 192.168.1.0/24)."""
+_LAN_CIDR_LOCK = threading.Lock()
+_LAN_CIDR_CACHE = {"cidr": "", "started": False}
+
+
+def _refresh_lan_cidr():
+    """Slow path: detect_self() runs ipconfig/route; never on a request."""
     try:
-        return _cached_self()[4] or ""
+        cidr = discover.detect_self()[4] or ""
     except Exception:
-        return ""
+        cidr = ""
+    with _LAN_CIDR_LOCK:
+        _LAN_CIDR_CACHE["cidr"] = cidr
+
+
+def _start_lan_cidr_refresher():
+    with _LAN_CIDR_LOCK:
+        if _LAN_CIDR_CACHE["started"]:
+            return
+        _LAN_CIDR_CACHE["started"] = True
+    def _loop():
+        while True:
+            try:
+                _refresh_lan_cidr()
+            except Exception:
+                pass
+            time.sleep(5.0)
+    threading.Thread(target=_loop, name="lan-cidr", daemon=True).start()
+
+
+def _lan_cidr():
+    """CIDR of the interface that reaches the router (e.g. 192.168.1.0/24).
+
+    Refreshed by a daemon thread so the 1s UI poll never runs
+    detect_self()/ipconfig. Before the first refresh it is empty, which
+    callers treat as "no LAN filter" rather than blocking.
+    """
+    with _LAN_CIDR_LOCK:
+        return _LAN_CIDR_CACHE["cidr"]
 
 
 def _in_lan(ip, cidr):
@@ -848,6 +880,7 @@ class _H(BaseHTTPRequestHandler):
 
 
 def run_web(port=8080):
+    _start_lan_cidr_refresher()
     srv = ThreadingHTTPServer(("127.0.0.1", port), _H)
     print(f"[*] netmon web UI: http://127.0.0.1:{port}/")
     print(f"[*] (run 'netmon sniff --with-demo 20' to feed it)")

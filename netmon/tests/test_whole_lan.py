@@ -102,6 +102,26 @@ class PruneSingleRouterTest(unittest.TestCase):
         self.assertIn("E0-73-E7-10-CF-C6", db)
         self.assertEqual(db["E0-73-E7-10-CF-C6"]["role"], "gateway")
 
+    def test_gateway_mac_from_found_when_arp_unavailable(self):
+        # CI/offline has no ARP table; the live discovery map must still
+        # supply the gateway MAC so the stale router MAC cannot survive.
+        db = self._db()
+        found = {
+            "192.168.1.1": "1C-61-B4-3F-CF-E8",
+            "192.168.1.11": "34-79-16-66-96-52",
+            "192.168.1.13": "F8-3D-C6-47-55-24",
+            "192.168.1.15": "9C-95-61-DD-A4-EE",
+        }
+        with mock.patch.object(discover, "arp_table", return_value={}), \
+             mock.patch.object(discover, "get_ipv4_gateway",
+                               return_value="192.168.1.1"):
+            discover.prune_devices(db, found=found, gw="192.168.1.1",
+                                   cidr="192.168.1.0/24")
+        gates = [e for e in db.values()
+                 if e.get("ip") == "192.168.1.1" and e.get("role") == "gateway"]
+        self.assertEqual(len(gates), 1)
+        self.assertEqual(gates[0]["mac"], "1C-61-B4-3F-CF-E8")
+
 
 class LogNewDevicesCompactsTest(unittest.TestCase):
     def setUp(self):

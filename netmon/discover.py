@@ -922,6 +922,12 @@ def prune_devices(db: dict, found: dict = None, gw: str = None,
             gw_mac = (arp_table() or {}).get(gw)
         except Exception:
             gw_mac = None
+    if not gw_mac and found and gw in found:
+        # `found` is the live authority for IP->MAC; use it when ARP is
+        # unavailable (offline/CI) instead of keeping a stale router MAC.
+        gw_mac = found.get(gw)
+        if isinstance(gw_mac, dict):
+            gw_mac = gw_mac.get("mac") or ""
     gw_mac = _norm_mac(gw_mac) if gw_mac else ""
     stats["gateway_mac"] = gw_mac
 

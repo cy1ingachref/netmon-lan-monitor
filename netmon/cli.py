@@ -513,6 +513,22 @@ def cmd_view(args):
             break
 
 
+def cmd_set_name(args):
+    from netmon import names
+    if not args.ip and not args.mac:
+        print("[!] pass --ip and/or --mac", file=sys.stderr)
+        return 2
+    if not args.name:
+        print("[!] pass --name", file=sys.stderr)
+        return 2
+    if not names.set_name_override(args.ip, args.mac, args.name):
+        print("[!] could not save the override", file=sys.stderr)
+        return 1
+    print(f"[+] pinned '{args.name}' for ip={args.ip or '-'} mac={args.mac or '-'}")
+    print(f"[+] saved to {names.NAME_OVERRIDES}")
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="netmon", description="cyberpunk LAN monitor")
     sub = p.add_subparsers(dest="cmd")
@@ -569,6 +585,11 @@ def build_parser():
     v = sub.add_parser("view", help="print a Wireshark-style summary of a .pcap (offline)")
     v.add_argument("pcap", nargs="?", default=None, help="path to capture.pcap (default: netmon/capture.pcap)")
     v.set_defaults(func=cmd_view)
+    n = sub.add_parser("set-name", help="pin a manual hostname for an IP/MAC (no router panel)")
+    n.add_argument("--ip", help="LAN IPv4 address (e.g. 192.168.1.15)")
+    n.add_argument("--mac", help="MAC address (e.g. 9c:95:61:dd:a4:ee)")
+    n.add_argument("--name", required=True, help="name to display for that device")
+    n.set_defaults(func=cmd_set_name)
     return p
 
 

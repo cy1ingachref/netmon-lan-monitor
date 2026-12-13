@@ -13,7 +13,9 @@ class NamesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self._old = names.HOSTNAMES_DB
+        self._old_overrides = names.NAME_OVERRIDES
         names.HOSTNAMES_DB = os.path.join(self.tmp.name, "hostnames.json")
+        names.NAME_OVERRIDES = os.path.join(self.tmp.name, "overrides.json")
         with names._LOCK:
             names._PENDING["ip"].clear()
             names._PENDING["mac"].clear()
@@ -21,6 +23,7 @@ class NamesTest(unittest.TestCase):
 
     def tearDown(self):
         names.HOSTNAMES_DB = self._old
+        names.NAME_OVERRIDES = self._old_overrides
         with names._LOCK:
             names._PENDING["ip"].clear()
             names._PENDING["mac"].clear()
@@ -66,6 +69,31 @@ class NamesTest(unittest.TestCase):
         names._flush(force=True)
         self.assertEqual(names._load()["ip"]["172.16.39.84"],
                          "Samirs-iPhone")
+
+    def test_mdns_prefers_friendly_instance_over_uuid(self):
+        # A real Android/TV reply carries the service type, a friendly
+        # instance and a UUID/model host label. Only the instance is useful.
+        names.observe(
+            src="172.16.39.84", dns_a="172.16.39.84",
+            dns_resp_name=("_googlecast._tcp.local,"
+                           "Living Room TV._androidtvremote2._tcp.local,"
+                           "7cff9cbd-1111-2222-3333-444455556666.local"))
+        names._flush(force=True)
+        self.assertEqual(names._load()["ip"]["172.16.39.84"], "Living Room TV")
+
+    def test_mdns_service_type_does_not_name_device(self):
+        names.observe(src="172.16.39.84", dns_a="172.16.39.84",
+                      dns_resp_name="_googlecast._tcp.local")
+        names._flush(force=True)
+        self.assertNotIn("172.16.39.84", names._load()["ip"])
+
+    def test_manual_override_wins(self):
+        self.assertTrue(names.set_name_override(
+            ip="172.16.39.84", name="Living Room TV"))
+        names.observe(src="172.16.39.84", dns_a="172.16.39.84",
+                      dns_resp_name="Android-2.local")
+        names._flush(force=True)
+        self.assertEqual(names.name_for("172.16.39.84"), "Living Room TV")
 
     def test_nbns_query_is_not_a_hostname(self):
         names.observe(src="172.16.39.156", nbns="WPAD<00>", nbns_resp="False")

@@ -213,7 +213,18 @@ def load_hostnames() -> dict:
 
 
 def cached_hostname(ip: str = "", mac: str = "") -> str:
-    """A name learned earlier for this IP or MAC (cheap, no network I/O)."""
+    """A name learned earlier for this IP or MAC (cheap, no network I/O).
+
+    A user pin in name_overrides.json wins; it is how silent/static devices
+    get a name without querying the router admin panel.
+    """
+    try:
+        from netmon import names as _names
+        v = _names.override_name(ip, mac)
+        if v:
+            return v
+    except Exception:
+        pass
     db = load_hostnames()
     m = (mac or "").upper().replace(":", "-")
     if m:

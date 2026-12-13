@@ -36,6 +36,10 @@ from concurrent.futures import ThreadPoolExecutor
 _HERE = os.path.dirname(os.path.abspath(__file__))
 HOSTNAMES_DB = os.path.join(_HERE, "hostnames.json")
 PCAP = os.path.join(_HERE, "capture.pcap")
+# Manual, user-owned name pins. Format: {"192.168.1.11": "...", "34-79-...": "..."}
+# These beat anything learned from the wire, and are how silent/static devices
+# get a name without touching the router admin panel.
+NAME_OVERRIDES = os.path.join(_HERE, "name_overrides.json")
 
 _LOCK = threading.RLock()
 _PENDING = {"ip": {}, "mac": {}}
@@ -46,7 +50,8 @@ _LOOKUP_RUNNING = False
 
 # Source priority. A DHCP client name or a NetBIOS/LLMNR answer is more
 # authoritative than a passive mDNS/PTR name; reverse DNS is the weakest.
-_SOURCE_RANK = {"dhcp": 5, "nbns": 4, "llmnr": 3, "mdns": 2, "rdns": 1}
+_SOURCE_RANK = {"dhcp": 5, "nbns": 4, "mdns_friendly": 4, "mdns_instance": 3,
+                "llmnr": 3, "mdns": 2, "rdns": 1}
 
 # Labels that say "a device" but not which device. A specific name from a
 # higher-priority source should replace them; a random mDNS UUID should not.
@@ -197,6 +202,135 @@ def _clean(raw: str) -> str:
     return n
 
 
+_MDNS_INSTANCE_RE = re.compile(
+    r"^(?P<instance>.+)\._[a-z0-9_.-]+\._(?:tcp|udp)\..+$", re.I)
+_MDNS_SERVICE_TYPE_RE = re.compile(
+    r"^_[a-z0-9_.-]+\._(?:tcp|udp)\..+$", re.I)
+
+
+def _mdns_friendly(name: str) -> bool:
+    """A human-friendly mDNS name rather than a model/UUID blob."""
+    n = (name or "").strip()
+    if not n or _looks_like_device_uuid(n):
+        return False
+    if " " in n:
+        return True
+    # All-caps model strings and long hyphenated IDs are usually firmware
+    # instance names, not something a user recognizes.
+    if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*", n) and len(n) > 8:
+        return False
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n.lower()) and len(n) > 12:
+        return False
+    return True
+
+
+def _mdns_candidates(raw: str):
+    """Parse the comma-joined dns.resp.name field into (name, source) pairs.
+
+    tshark aggregates every DNS owner/target name in a response into one
+    comma-separated string. That string mixes service types
+    (``_googlecast._tcp.local``), service instances
+    (``Living Room TV._androidtvremote2._tcp.local``) and host names
+    (``Android-2.local``). We only want the last two, and prefer a friendly
+    instance over a UUID/model label.
+    """
+    if not raw:
+        return []
+    out = []
+    seen = set()
+    for part in str(raw).split(","):
+        p = part.strip().rstrip(".")
+        if not p:
+            continue
+        low = p.lower()
+        if "in-addr.arpa" in low or "ip6.arpa" in low:
+            continue
+        # Reverse-DNS nibble labels (e.g. 0.7.E.6...ip6.arpa) are addresses.
+        if re.fullmatch(r"(?:[0-9a-f]{1,4}\.){3,}[0-9a-f]{1,4}", low):
+            continue
+        if _MDNS_SERVICE_TYPE_RE.match(low):
+            continue
+        m = _MDNS_INSTANCE_RE.match(p)
+        if m:
+            inst = m.group("instance").strip().strip(" .")
+            nm = _clean(inst)
+            if nm:
+                src = "mdns_friendly" if _mdns_friendly(nm) else "mdns_instance"
+                key = (nm, src)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((nm, src))
+            continue
+        nm = _clean(p)
+        if nm:
+            src = "mdns_friendly" if _mdns_friendly(nm) else "mdns"
+            key = (nm, src)
+            if key not in seen:
+                seen.add(key)
+                out.append((nm, src))
+    return out
+
+
+def _mdns_best(raw: str):
+    """Return the best (name, source) from an mDNS response name field."""
+    cands = _mdns_candidates(raw)
+    if not cands:
+        return None
+    # Source rank first; within mDNS, a friendly instance beats a UUID host.
+    return max(cands, key=lambda ns: (_SOURCE_RANK.get(ns[1], 0),
+                                     1 if ns[1] == "mdns_friendly" else 0))
+
+
+def _load_overrides() -> dict:
+    try:
+        with open(NAME_OVERRIDES, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_overrides(d: dict):
+    try:
+        tmp = NAME_OVERRIDES + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, NAME_OVERRIDES)
+    except Exception:
+        pass
+
+
+def override_name(ip: str = "", mac: str = "") -> str:
+    """A user-pinned name for this IP/MAC, or '' if none."""
+    d = _load_overrides()
+    if ip and ip in d:
+        n = _clean(d[ip])
+        if n:
+            return n
+    m = _norm_mac(mac)
+    if m:
+        for key in (m, m.replace("-", ":"), m.replace("-", "")):
+            if key in d:
+                n = _clean(d[key])
+                if n:
+                    return n
+    return ""
+
+
+def set_name_override(ip: str = "", mac: str = "", name: str = "") -> bool:
+    """Pin a manual name for an IP and/or MAC. This never touches a router."""
+    name = _clean(name)
+    if not name:
+        return False
+    d = _load_overrides()
+    if ip:
+        d[ip] = name
+    if mac:
+        d[_norm_mac(mac)] = name
+    _save_overrides(d)
+    return True
+
+
 def _put_ip(ip: str, name: str, source: str = "mdns"):
     name = _clean(name)
     if not name or not _is_lan_ip(ip or ""):
@@ -301,18 +435,29 @@ def observe(src="", dst="", eth_src="", hostname="", mac="", your_ip="",
         changed |= _put_ip(src, nbns, "nbns")
         changed |= _put_mac(eth_src or mac, nbns, "nbns")
 
-    # --- mDNS: A/AAAA answer maps an address to a host name ---
+    # --- mDNS: map an address to the best host/instance name in the reply.
+        # dns.resp.name aggregates service types, service instances and host names
+        # into one comma-separated string; _mdns_best() picks the friendly one and
+        # ignores UUID/model labels.
     if dns_a:
         ips = [x.strip() for x in dns_a.split(",") if x.strip()]
-        names = [x for x in (dns_resp_name or "").split(",") if x.strip()]
-        if ips and names:
-            for i, ip in enumerate(ips):
-                nm = names[i] if i < len(names) else names[0]
-                changed |= _put_ip(ip, nm, "mdns")
+        best = _mdns_best(dns_resp_name or "")
+        if best:
+            nm, src = best
+            for ip in ips:
+                changed |= _put_ip(ip, nm, src)
             # The source MAC is the answering device; mapping it too keeps the
             # MAC-bound name when the IP is transient or changes via DHCP.
             if eth_src:
-                changed |= _put_mac(eth_src, names[0], "mdns")
+                changed |= _put_mac(eth_src, nm, src)
+        else:
+            names = [x for x in (dns_resp_name or "").split(",") if x.strip()]
+            if ips and names:
+                for i, ip in enumerate(ips):
+                    nm = names[i] if i < len(names) else names[0]
+                    changed |= _put_ip(ip, nm, "mdns")
+                if eth_src:
+                    changed |= _put_mac(eth_src, names[0], "mdns")
 
     # --- LLMNR: only answers carry the responder's own name (queries must
     # not label the querier with the name it was looking up) ---
@@ -412,6 +557,15 @@ def _mdns_scan(ips, timeout: float = 3.5) -> dict:
         s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
         s.settimeout(0.4)
         queries = []
+        # Service discovery first: a device's friendly instance ("Living Room
+        # TV._androidtvremote2._tcp.local") only arrives when its service is
+        # advertised/queried, not from a reverse-PTR lookup.
+        for svc in ("_services._dns-sd._udp.local",
+                    "_androidtvremote2._tcp.local",
+                    "_googlecast._tcp.local"):
+            q = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0)
+            q += _enc_name(svc) + struct.pack("!HH", 12, 1)
+            queries.append(q)
         for ip in ips[:256]:
             rev = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
             q = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0)
@@ -428,6 +582,7 @@ def _mdns_scan(ips, timeout: float = 3.5) -> dict:
             if _pass == 0:
                 time.sleep(0.8)
         found = {}
+        scores = {}
         end = time.time() + timeout
         while time.time() < end:
             try:
@@ -444,25 +599,37 @@ def _mdns_scan(ips, timeout: float = 3.5) -> dict:
                 for _ in range(qd):
                     _, off = _dec_name(data, off)
                     off += 4
+                answer_names = []
+                a_ips = []
                 for _ in range(an):
                     nm, off = _dec_name(data, off)
                     rtype, _rclass, _ttl, rdlen = struct.unpack(
                         "!HHIH", data[off:off + 10])
                     off += 10
+                    answer_names.append(nm)
                     if rtype == 12:                      # PTR -> host name
                         target, _ = _dec_name(data, off)
-                        clean = _clean(target)
-                        if clean:
-                            found.setdefault(addr[0], clean)
+                        answer_names.append(target)
                     elif rtype in (1, 28):               # A/AAAA -> address
-                        ips_here = []
                         if rtype == 1 and rdlen == 4:
-                            ips_here = [socket.inet_ntoa(data[off:off + 4])]
-                        clean = _clean(nm)
-                        if clean:
-                            for a in ips_here:
-                                found.setdefault(a, clean)
+                            a_ips.append(socket.inet_ntoa(data[off:off + 4]))
                     off += rdlen
+                # The reply often carries a friendly service instance
+                # ("Living Room TV._androidtvremote2._tcp.local") next to a
+                # UUID/model host label. Pick the friendly one instead of the
+                # first A/PTR name.
+                best = _mdns_best(",".join(answer_names))
+                if best:
+                    targets = a_ips or [addr[0]]
+                    for a in targets:
+                        if _is_lan_ip(a):
+                            score = _SOURCE_RANK.get(best[1], 0)
+                            # Multiple answers can arrive for one device
+                            # (Google Cast vs Android TV). Keep the best
+                            # quality, not the last one.
+                            if a not in scores or score > scores[a]:
+                                found[a] = best[0]
+                                scores[a] = score
             except Exception:
                 continue
         return found
@@ -477,7 +644,10 @@ def _mdns_scan(ips, timeout: float = 3.5) -> dict:
 
 
 def name_for(ip: str = "", mac: str = "") -> str:
-    """Best cached name (pending first, then persisted)."""
+    """Best cached name (user pin first, then pending, then persisted)."""
+    ov = override_name(ip, mac)
+    if ov:
+        return ov
     with _LOCK:
         if ip and _PENDING["ip"].get(ip):
             return _PENDING["ip"][ip]
